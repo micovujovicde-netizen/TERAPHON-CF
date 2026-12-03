@@ -2,6 +2,11 @@ name: TERAPHON — deploy license Worker
 
 on:
   workflow_dispatch:
+    inputs:
+      enable_web_licensing:
+        description: Enable web licensing after applying the additive device-link schema
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -35,6 +40,7 @@ jobs:
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          ENABLE_WEB_LICENSING: ${{ inputs.enable_web_licensing }}
         shell: bash
         run: |
           set -euo pipefail
@@ -74,9 +80,25 @@ jobs:
               'database_id = "' + database_id + '"',
               ''
           ])
+          if os.environ.get('ENABLE_WEB_LICENSING') == 'true':
+              config += '\n[vars]\nWEB_DEVICE_LINK_ENABLED = "true"\n'
           with open('worker/wrangler.toml','w',encoding='utf-8') as f: f.write(config)
           print('Existing TERAPHON D1 located. Existing variables preserved.')
           PY
+
+      - name: Apply additive web-device migration to the existing D1 database
+        if: inputs.enable_web_licensing
+        working-directory: worker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          migration=$(mktemp)
+          trap 'rm -f "$migration"' EXIT
+          sed -n '/^-- BEGIN TERAPHON_WEB_DEVICE_MIGRATION_V1$/,$p' schema.sql > "$migration"
+          test -s "$migration"
+          npx --yes wrangler@4.40.2 d1 execute DB --remote --config wrangler.toml --file "$migration"
 
       - name: Deploy only teraphon-license Worker
         uses: cloudflare/wrangler-action@v4
@@ -104,3 +126,19 @@ jobs:
               if attempt==7: raise SystemExit('Worker deployed, but expected safe /v1/health response was not observed.')
               time.sleep(5)
           PY
+
+      - name: Verify live browser entitlement without creating a trial
+        if: inputs.enable_web_licensing
+        run: |
+          set -euo pipefail
+          url=https://teraphon-license.micovujovic-de.workers.dev/v2/web/entitlement
+          origin=https://play.teraphonia.com
+          headers=$(mktemp)
+          token=$(openssl rand -hex 32)
+          curl -fsS --retry 4 --max-time 15 -D "$headers" -o /dev/null -X OPTIONS \
+            -H "Origin: $origin" -H 'Access-Control-Request-Method: GET' \
+            -H 'Access-Control-Request-Headers: authorization' "$url"
+          grep -iq "^access-control-allow-origin: $origin" "$headers"
+          curl -fsS --retry 4 --max-time 15 -H "Origin: $origin" \
+            -H "Authorization: Bearer $token" "$url" |
+            node -e 'const x=JSON.parse(require("fs").readFileSync(0,"utf8")); if(x.active!==false || x.linked!==false) process.exit(1);'

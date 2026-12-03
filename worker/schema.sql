@@ -1,5 +1,4 @@
--- Use a BRAND-NEW Cloudflare D1 database exclusively for TERAPHON.
--- Based on the user-supplied BrakeMonster v4 schema and migration.
+-- Canonical schema for local testing. Apply only additive migrations to existing D1.
 CREATE TABLE IF NOT EXISTS licenses (
  id TEXT PRIMARY KEY, creem_customer_id TEXT, creem_subscription_id TEXT,
  creem_order_id TEXT, product_id TEXT, customer_email TEXT,
@@ -50,3 +49,40 @@ CREATE TABLE IF NOT EXISTS teraphon_email_outbox (
   created_at TEXT DEFAULT CURRENT_TIMESTAMP,
   sent_at TEXT
 );
+
+-- BEGIN TERAPHON_WEB_DEVICE_MIGRATION_V1
+-- Additive migration for the existing teraphon-licenses database.
+CREATE TABLE IF NOT EXISTS teraphon_web_links (
+  challenge_hash TEXT PRIMARY KEY NOT NULL,
+  browser_hash TEXT UNIQUE NOT NULL,
+  expires_at_ms INTEGER NOT NULL,
+  license_id TEXT,
+  anchor_hash TEXT,
+  CHECK ((license_id IS NULL) = (anchor_hash IS NULL))
+);
+CREATE INDEX IF NOT EXISTS idx_tera_web_link_anchor
+  ON teraphon_web_links (license_id, anchor_hash);
+CREATE INDEX IF NOT EXISTS idx_tera_web_link_expiry
+  ON teraphon_web_links (expires_at_ms) WHERE anchor_hash IS NULL;
+
+CREATE TABLE IF NOT EXISTS teraphon_released_slots (
+  license_id TEXT NOT NULL,
+  token_hash TEXT NOT NULL,
+  PRIMARY KEY (license_id, token_hash)
+);
+
+CREATE TRIGGER IF NOT EXISTS tera_slot_release
+AFTER DELETE ON license_devices
+BEGIN
+  DELETE FROM teraphon_web_links
+    WHERE license_id = OLD.license_id AND anchor_hash = OLD.token_hash;
+  INSERT OR IGNORE INTO teraphon_released_slots (license_id, token_hash)
+    VALUES (OLD.license_id, OLD.token_hash);
+END;
+
+CREATE TRIGGER IF NOT EXISTS tera_slot_register
+AFTER INSERT ON license_devices
+BEGIN
+  DELETE FROM teraphon_released_slots
+    WHERE license_id = NEW.license_id AND token_hash = NEW.token_hash;
+END;

@@ -75,9 +75,9 @@ async function deviceHash(token) {
   return Array.from(new Uint8Array(digest),v=>v.toString(16).padStart(2,'0')).join('');
 }
 const SITE_ORIGINS=new Set(['https://teraphonia.com','https://www.teraphonia.com']);
-function withCors(response,request) {
+function withCors(response,request,origins=SITE_ORIGINS) {
   const origin=request.headers.get('Origin');
-  if (!origin || !SITE_ORIGINS.has(origin)) return response;
+  if (!origin || !origins.has(origin)) return response;
   const headers=new Headers(response.headers);
   headers.set('access-control-allow-origin',origin);
   headers.set('access-control-allow-methods','GET, POST, OPTIONS');
@@ -106,16 +106,17 @@ async function entitlement(db,hash,products) {
   return {active:validUntil>now,validUntil,plan:activePlan,entitlementType:validUntil>now?'paid':'free',status:type};
 }
 const TRIAL_MS = 7 * 86_400_000;
-async function trialEntitlement(db, fingerprint) {
+async function trialEntitlement(db, fingerprint, start = true) {
   if (!/^[a-f0-9]{64}$/.test(fingerprint || ''))
     return {active:false,validUntil:0,plan:'free',entitlementType:'free',status:'No trial identity'};
   const now = Date.now();
-  await db.prepare('INSERT OR IGNORE INTO teraphon_trial_devices (device_fingerprint,first_seen_ms) VALUES (?1,?2)')
+  if(start) await db.prepare('INSERT OR IGNORE INTO teraphon_trial_devices (device_fingerprint,first_seen_ms) VALUES (?1,?2)')
     .bind(fingerprint,now).run();
   const row = await db.prepare('SELECT first_seen_ms FROM teraphon_trial_devices WHERE device_fingerprint=?1')
     .bind(fingerprint).first();
-  const start = Number(row?.first_seen_ms);
-  const until = Number.isSafeInteger(start) && start > 0 ? start + TRIAL_MS : 0;
+  const firstSeen = Number(row?.first_seen_ms);
+  const until = Number.isSafeInteger(firstSeen) && firstSeen > 0 ? firstSeen + TRIAL_MS : 0;
+  if(!until) return {active:false,validUntil:0,plan:'free',entitlementType:'free',status:'Trial not started'};
   return until > now
     ? {active:true,validUntil:until,plan:'trial',entitlementType:'trial',status:'7-day TERAPHON trial'}
     : {active:false,validUntil:0,plan:'free',entitlementType:'free',status:'7-day trial ended'};
@@ -265,10 +266,244 @@ function bindingStatements(db,obj,eventType,productPlan) {
     key=id(obj.subscription)||id(obj.order);
   }
   if (!key) return [];
-  return [db.prepare(`INSERT OR IGNORE INTO license_devices
-    (license_id,token_hash) VALUES(?1,?2)`).bind(key,hash)];
+  return [db.prepare(`INSERT OR IGNORE INTO license_devices (license_id,token_hash)
+    SELECT ?1,?2
+    WHERE (SELECT COUNT(*) FROM license_devices WHERE license_id=?1)<3
+      AND NOT EXISTS (SELECT 1 FROM teraphon_released_slots WHERE license_id=?1 AND token_hash=?2)`)
+    .bind(key,hash)];
 }
-async function checkout(request,env,products) {
+
+const WEB_LINK_ORIGINS = new Set(['https://player.teraphonia.com']);
+const TRIAL_LINK = '@trial';
+const HEX_TOKEN = /^[a-f0-9]{64}$/;
+
+async function consumeBrowserChallenge(db, challenge, licenseId, anchor, now) {
+  return db.prepare(`UPDATE teraphon_web_links SET license_id=?1,anchor_hash=?2
+    WHERE challenge_hash=?3 AND expires_at_ms>?4 AND anchor_hash IS NULL AND browser_hash<>?2
+      AND (?1='@trial' OR EXISTS (
+        SELECT 1 FROM license_devices WHERE license_id=?1 AND token_hash=?2
+      )) RETURNING license_id`).bind(licenseId,anchor,await sha256(challenge),now).first();
+}
+
+async function confirmedWebTrial(db, fingerprint, now) {
+  const trial=await db.prepare('SELECT first_seen_ms FROM teraphon_trial_devices WHERE device_fingerprint=?1')
+    .bind(fingerprint).first();
+  const validUntil=Number(trial?.first_seen_ms||0)+TRIAL_MS;
+  return {active:Boolean(trial && validUntil>now),linked:Boolean(trial),plan:trial?'trial':null,
+    status:trial?(validUntil>now?'trial':'trial_expired'):'inactive',validUntil:trial?validUntil:0};
+}
+
+async function billingPortal(env,anchor) {
+      if(!billingOn(env) || !env.DB) return json({error:'Portal unavailable'},503);
+      try {
+        const owner=await env.DB.prepare(`SELECT l.creem_customer_id FROM licenses l
+          JOIN license_devices d ON d.license_id=l.id WHERE d.token_hash=?1
+          AND l.creem_customer_id IS NOT NULL ORDER BY l.last_event_ms DESC LIMIT 1`)
+          .bind(anchor).first();
+        if (!owner?.creem_customer_id) return json({error:'No verified TERAPHON purchase for this installation'},404);
+        const response=await fetch('https://api.creem.io/v1/customers/billing', {
+          method:'POST',redirect:'manual',
+          headers:{'x-api-key':env.CREEM_API_KEY,'content-type':'application/json'},
+          body:JSON.stringify({customer_id:owner.creem_customer_id})
+        });
+        if(!response.ok) return json({error:'Creem portal unavailable'},502);
+        const payload=await response.json();
+        let destination;try{destination=new URL(payload.customer_portal_link)}
+        catch{return json({error:'Invalid portal response'},502)}
+        if(destination.protocol!=='https:'||destination.username||destination.password||destination.port||
+           !(destination.hostname==='creem.io'||destination.hostname.endsWith('.creem.io')))
+          return json({error:'Untrusted portal URL'},502);
+        return json({url:destination.toString()});
+      }catch(error){console.error('TERAPHON portal error');return json({error:'Portal unavailable'},503)}
+}
+
+async function nativeWebAccess(request,env,products,path,anchor,now) {
+  // Browser tokens and native credentials are intentionally independent. Local TERA
+  // submits these requests over TLS and never returns its credential to the browser.
+  if(request.headers.has('Origin')) return json({error:'Open the installed TERA app'},403);
+  let input;
+  try { input=await smallRequest(request); }
+  catch { return json({error:'Invalid JSON'},400); }
+
+  if(path.endsWith('/verify')) {
+    if(typeof input?.browserToken!=='string'||!HEX_TOKEN.test(input.browserToken))
+      return json({active:false});
+    const link=await env.DB.prepare('SELECT license_id,anchor_hash FROM teraphon_web_links WHERE browser_hash=?1')
+      .bind(await deviceHash(input.browserToken)).first();
+    if(!link) return json({active:false});
+    if(link.license_id===TRIAL_LINK){
+      const teraFingerprint=typeof input.trialId==='string'&&HEX_TOKEN.test(input.trialId)
+        ? await sha256('TERAPHON_WEB_TRIAL_V1:'+input.trialId) : anchor;
+      if(link.anchor_hash!==teraFingerprint && link.anchor_hash!==input.legacyTrialId) return json({active:false});
+      return json({active:(await confirmedWebTrial(env.DB,link.anchor_hash,now)).active});
+    }
+    if(link.anchor_hash!==anchor) return json({active:false});
+    const licence=await env.DB.prepare(`SELECT l.product_id,l.status,l.expires_at FROM licenses l
+      JOIN license_devices d ON l.id=d.license_id WHERE d.license_id=?1 AND d.token_hash=?2`)
+      .bind(link.license_id,anchor).first();
+    return json({active:licensed(licence,products)});
+  }
+
+  if(path.endsWith('/portal')) return billingPortal(env,anchor);
+
+  if(path.endsWith('/checkout')) return checkout(new Request(request.url,{
+    method:'POST',headers:request.headers,body:JSON.stringify({plan:input?.plan})
+  }),env,products,true);
+
+  const current=await installedPaidLicense(env.DB,anchor,products);
+  if(path.endsWith('/devices') || path.endsWith('/release')) {
+    if(!current) return json({error:'Active licence required'},403);
+    const rows=(await env.DB.prepare(`SELECT token_hash FROM license_devices WHERE license_id=?1
+      ORDER BY created_at,token_hash`).bind(current.id).all()).results||[];
+    const devices=rows.map((row,i)=>({deviceId:row.token_hash.slice(0,16),slot:i+1,thisDevice:row.token_hash===anchor}));
+    if(path.endsWith('/devices')) return json({devices,used:devices.length,deviceLimit:3});
+    const target=devices.findIndex(device=>device.deviceId===input?.deviceId);
+    if(target<0) return json({error:'Device no longer registered'},404);
+    await env.DB.prepare('DELETE FROM license_devices WHERE license_id=?1 AND token_hash=?2')
+      .bind(current.id,rows[target].token_hash).run();
+    return json({released:true,used:await usedSlots(env.DB,current.id)});
+  }
+
+  const challenge=input?.challenge;
+  if(typeof challenge!=='string'||!HEX_TOKEN.test(challenge)) return json({error:'Invalid challenge'},400);
+  const pending=await env.DB.prepare(`SELECT browser_hash FROM teraphon_web_links
+    WHERE challenge_hash=?1 AND expires_at_ms>?2 AND anchor_hash IS NULL`)
+    .bind(await sha256(challenge),now).first();
+  if(!pending || pending.browser_hash===anchor) return json({error:'Challenge expired, replaced, or already used'},409);
+
+  let license=current;
+  if(path.endsWith('/activate')) {
+    const code=normalizedActivationCode(input?.code);
+    if(!code) return json({error:'Invalid licence number'},400);
+    license=await codeLicense(env.DB,code,products);
+    if(!license) return json({error:'Invalid or expired licence'},403);
+    // Match the legacy activation limit, and consume the pending browser challenge
+    // in the same D1 transaction as the registration.
+    const challengeHash=await sha256(challenge);
+    await env.DB.batch([
+      env.DB.prepare(`INSERT OR IGNORE INTO license_devices (license_id,token_hash)
+        SELECT ?1,?2 WHERE (SELECT COUNT(*) FROM license_devices WHERE license_id=?1)<3
+        AND EXISTS (SELECT 1 FROM teraphon_web_links
+          WHERE challenge_hash=?3 AND expires_at_ms>?4 AND anchor_hash IS NULL)`)
+        .bind(license.id,anchor,challengeHash,now),
+      env.DB.prepare(`UPDATE teraphon_web_links SET license_id=?1,anchor_hash=?2
+        WHERE challenge_hash=?3 AND expires_at_ms>?4 AND anchor_hash IS NULL
+          AND EXISTS (SELECT 1 FROM license_devices WHERE license_id=?1 AND token_hash=?2)`)
+        .bind(license.id,anchor,challengeHash,now)
+    ]);
+    const linked=await env.DB.prepare(`SELECT license_id FROM teraphon_web_links
+      WHERE challenge_hash=?1 AND license_id=?2 AND anchor_hash=?3`).bind(challengeHash,license.id,anchor).first();
+    return linked ? json({linked:true}) : json({error:'Device limit reached or link expired'},409);
+  }
+  if(license) {
+    const linked=await consumeBrowserChallenge(env.DB,challenge,license.id,anchor,now);
+    return linked ? json({linked:true}) : json({error:'Link expired'},409);
+  }
+
+  // New browser installations never create a new trial. The native app calls
+  // this explicit route with its retained trial identity.
+  const teraFingerprint=typeof input?.trialId==='string'&&HEX_TOKEN.test(input.trialId)
+    ? await sha256('TERAPHON_WEB_TRIAL_V1:'+input.trialId) : anchor;
+  const legacyFingerprint=typeof input?.legacyTrialId==='string'&&HEX_TOKEN.test(input.legacyTrialId)
+    ? input.legacyTrialId : null;
+  const fingerprint=legacyFingerprint||teraFingerprint;
+  if(legacyFingerprint && legacyFingerprint!==teraFingerprint) {
+    // The Android provider is paired to its local signed TERA companion. Keep
+    // whichever trial date was already recorded first on either application.
+    const first=await env.DB.prepare(`SELECT MIN(first_seen_ms) AS start FROM teraphon_trial_devices
+      WHERE device_fingerprint IN (?1,?2)`).bind(legacyFingerprint,teraFingerprint).first();
+    if(Number(first?.start)>0) await env.DB.batch([legacyFingerprint,teraFingerprint].map(identity=>
+      env.DB.prepare(`INSERT INTO teraphon_trial_devices (device_fingerprint,first_seen_ms) VALUES (?1,?2)
+        ON CONFLICT(device_fingerprint) DO UPDATE SET first_seen_ms=MIN(first_seen_ms,excluded.first_seen_ms)`)
+        .bind(identity,Number(first.start))));
+  }
+  if(path.endsWith('/trial')) {
+    const challengeHash=await sha256(challenge);
+    await env.DB.batch([
+      env.DB.prepare(`INSERT OR IGNORE INTO teraphon_trial_devices (device_fingerprint,first_seen_ms)
+        SELECT ?1,?2 WHERE EXISTS (SELECT 1 FROM teraphon_web_links
+          WHERE challenge_hash=?3 AND expires_at_ms>?2 AND anchor_hash IS NULL)`).bind(fingerprint,now,challengeHash),
+      env.DB.prepare(`UPDATE teraphon_web_links SET license_id='@trial',anchor_hash=?1
+        WHERE challenge_hash=?2 AND expires_at_ms>?3 AND anchor_hash IS NULL`).bind(fingerprint,challengeHash,now)
+    ]);
+    const linked=await env.DB.prepare(`SELECT license_id FROM teraphon_web_links
+      WHERE challenge_hash=?1 AND license_id='@trial' AND anchor_hash=?2`).bind(challengeHash,fingerprint).first();
+    if(!linked) return json({error:'Link expired'},409);
+  } else {
+    const trial=await confirmedWebTrial(env.DB,fingerprint,now);
+    if(!trial.linked) return json({error:'No licence or trial on this device'},403);
+    if(!await consumeBrowserChallenge(env.DB,challenge,TRIAL_LINK,fingerprint,now))
+      return json({error:'Link expired'},409);
+  }
+  return json({linked:true});
+}
+
+const WEB_LINK_TTL_MS = 5 * 60_000;
+
+async function linkedWebAccess(request,env,products,path) {
+  const origin=request.headers.get('Origin');
+  if(origin && !WEB_LINK_ORIGINS.has(origin)) return json({error:'Origin forbidden'},403);
+  if(env.WEB_DEVICE_LINK_ENABLED!=='true') return json({error:'Not found'},404);
+  const expectedMethods={
+    '/v2/web/entitlement':'GET',
+    '/v2/web/link/prepare':'POST',
+    '/v2/web/link/approve':'POST',
+    '/v2/web/native/activate':'POST', '/v2/web/native/link':'POST',
+    '/v2/web/native/trial':'POST', '/v2/web/native/devices':'POST',
+    '/v2/web/native/release':'POST', '/v2/web/native/checkout':'POST', '/v2/web/native/portal':'POST', '/v2/web/native/verify':'POST'
+  };
+  if(!Object.hasOwn(expectedMethods,path)) return json({error:'Not found'},404);
+  if(request.method==='OPTIONS') return new Response(null,{status:204,headers:{'cache-control':'no-store'}});
+  if(request.method!==expectedMethods[path]) return json({error:'Method not allowed'},405);
+  if(!env.DB) return json({error:'Database unavailable'},503);
+  const token=bearer(request);
+  if(!token) return json({error:'Unauthorized'},401);
+  const hash=await deviceHash(token);
+  const now=Date.now();
+
+  if(path.startsWith('/v2/web/native/')) return nativeWebAccess(request,env,products,path,hash,now);
+  if(path==='/v2/web/entitlement') {
+    const link=await env.DB.prepare('SELECT license_id,anchor_hash FROM teraphon_web_links WHERE browser_hash=?1')
+      .bind(hash).first();
+    if(link?.license_id===TRIAL_LINK) return json(await confirmedWebTrial(env.DB,link.anchor_hash,now));
+    const license=await env.DB.prepare(`SELECT l.id,l.status,l.product_id,l.expires_at
+      FROM teraphon_web_links w JOIN license_devices d
+        ON d.license_id=w.license_id AND d.token_hash=w.anchor_hash
+      JOIN licenses l ON l.id=d.license_id WHERE w.browser_hash=?1`).bind(hash).first();
+    if(!license) return json({active:false,linked:false});
+    const active=licensed(license,products);
+    const plan=planMap(products).get(license.product_id)||null;
+    return json({
+      active,linked:true,plan,status:license.status,expiresAt:license.expires_at,
+      deviceLimit:3,used:await usedSlots(env.DB,license.id),
+      validUntil:active?(license.status==='lifetime'?253402300799000:Date.parse(license.expires_at)):0
+    });
+  }
+  if(path==='/v2/web/link/prepare') {
+    const challenge=Array.from(crypto.getRandomValues(new Uint8Array(32)),
+      byte=>byte.toString(16).padStart(2,'0')).join('');
+    const expiresAt=now+WEB_LINK_TTL_MS;
+    const pending=await env.DB.prepare(`INSERT INTO teraphon_web_links (challenge_hash,browser_hash,expires_at_ms)
+      VALUES (?1,?2,?3) ON CONFLICT(browser_hash) DO UPDATE
+      SET challenge_hash=excluded.challenge_hash,expires_at_ms=excluded.expires_at_ms
+      WHERE teraphon_web_links.anchor_hash IS NULL RETURNING expires_at_ms`)
+      .bind(await sha256(challenge),hash,expiresAt).first();
+    return pending ? json({challenge,expiresAt},201) : json({error:'Browser already linked'},409);
+  }
+  const anchor=await installedPaidLicense(env.DB,hash,products);
+  if(!anchor) return json({error:'Active registered installation required'},403);
+  let input;
+  try { input=await smallRequest(request); }
+  catch { return json({error:'Invalid JSON'},400); }
+  if(!/^[a-f0-9]{64}$/.test(input?.challenge||'')) return json({error:'Invalid challenge'},400);
+  const approved=await env.DB.prepare(`UPDATE teraphon_web_links SET license_id=?1,anchor_hash=?2
+    WHERE challenge_hash=?3 AND expires_at_ms>?4 AND anchor_hash IS NULL AND browser_hash<>?2
+      AND EXISTS (SELECT 1 FROM license_devices WHERE license_id=?1 AND token_hash=?2)
+    RETURNING license_id`)
+    .bind(anchor.id,hash,await sha256(input.challenge),Date.now()).first();
+  return approved ? json({linked:true}) : json({error:'Challenge expired, replaced, or already used'},409);
+}
+async function checkout(request,env,products,web=false) {
   if(!billingOn(env)) return json({error:'Checkout not enabled'},503);
   const rawToken=bearer(request);
   if(!rawToken) return json({error:'Invalid installation credential'},401);
@@ -282,8 +517,8 @@ async function checkout(request,env,products) {
     body:JSON.stringify({
       product_id:products[plan],units:1,
       request_id:crypto.randomUUID(),
-      success_url:'https://teraphonia.com/?purchase=teraphon',
-      metadata:{tera_device_hash:hash,tera_origin:'teraphon_android'}
+      success_url:web ? 'https://player.teraphonia.com/?purchase=teraphon' : 'https://teraphonia.com/?purchase=teraphon',
+      metadata:{tera_device_hash:hash,tera_origin:web?'teraphon_web':'teraphon_android'}
     }),redirect:'manual'
   });
   if(!creem.ok)return json({error:'Checkout provider unavailable'},502);
@@ -583,6 +818,13 @@ export default {
     const u=new URL(request.url);
     const products=configuredProducts(env);
     const productPlan=planMap(products);
+    if(u.pathname.startsWith('/v2/web/')) {
+      try {
+        return withCors(await linkedWebAccess(request,env,products,u.pathname),request,WEB_LINK_ORIGINS);
+      } catch {
+        return withCors(json({error:'Web licensing unavailable'},503),request,WEB_LINK_ORIGINS);
+      }
+    }
     if(u.pathname==='/admin/gift') return giftAdmin(request,env,products);
     if (u.pathname==='/' && request.method==='GET') {
       return json({service:'TERAPHON Licensing',status:'online',
@@ -602,7 +844,7 @@ export default {
         const result=await entitlement(env.DB,await deviceHash(token),products);
         // Paid access takes precedence; trial is bound to a stable app-specific fingerprint.
         if (result.active) return withCors(json(result),request);
-        return withCors(json(await trialEntitlement(env.DB,request.headers.get('X-Tera-Trial-Device'))),request);
+        return withCors(json(await trialEntitlement(env.DB,request.headers.get('X-Tera-Trial-Device'),u.searchParams.get('trial')!=='read')),request);
       } catch(e) {console.error('Entitlement D1 failure');return json({error:'Database unavailable'},503);}
     }
     if(u.pathname==='/v1/checkout' && request.method==='OPTIONS')
@@ -613,28 +855,9 @@ export default {
     if(['/v1/activation-code','/v1/activate','/v1/devices','/v1/release'].includes(u.pathname))
       return withCors(await activationCodes(request,env,products,request.method,u.pathname),request);
     if(u.pathname==='/v1/portal' && request.method==='POST') {
-      if(!billingOn(env) || !env.DB) return json({error:'Portal unavailable'},503);
-      const token=bearer(request); if(!token) return json({error:'Unauthorized'},401);
-      try {
-        const owner=await env.DB.prepare(`SELECT l.creem_customer_id FROM licenses l
-          JOIN license_devices d ON d.license_id=l.id WHERE d.token_hash=?1
-          AND l.creem_customer_id IS NOT NULL ORDER BY l.last_event_ms DESC LIMIT 1`)
-          .bind(await deviceHash(token)).first();
-        if (!owner?.creem_customer_id) return json({error:'No verified TERAPHON purchase for this installation'},404);
-        const response=await fetch('https://api.creem.io/v1/customers/billing', {
-          method:'POST',redirect:'manual',
-          headers:{'x-api-key':env.CREEM_API_KEY,'content-type':'application/json'},
-          body:JSON.stringify({customer_id:owner.creem_customer_id})
-        });
-        if(!response.ok) return json({error:'Creem portal unavailable'},502);
-        const payload=await response.json();
-        let destination;try{destination=new URL(payload.customer_portal_link)}
-        catch{return json({error:'Invalid portal response'},502)}
-        if(destination.protocol!=='https:'||destination.username||destination.password||destination.port||
-           !(destination.hostname==='creem.io'||destination.hostname.endsWith('.creem.io')))
-          return json({error:'Untrusted portal URL'},502);
-        return withCors(json({url:destination.toString()}),request);
-      }catch(error){console.error('TERAPHON portal error');return json({error:'Portal unavailable'},503)}
+      const token=bearer(request);
+      if(!token) return json({error:'Unauthorized'},401);
+      return withCors(await billingPortal(env,await deviceHash(token)),request);
     }
     if(u.pathname!=='/webhook') return json({error:'Not found'},404);
     if (request.method!=='POST') return json({error:'Method not allowed'},405);

@@ -28,7 +28,7 @@ jobs:
         run: |
           set -euo pipefail
           node --check worker/teraphon-license.js
-          node --no-warnings worker/test-teraphon-worker.mjs
+          node --no-warnings --test worker/test-teraphon-worker.mjs
           node --no-warnings worker/test-payment-hooks.mjs
 
       - name: Find existing TERAPHON D1 database (never create or replace)
@@ -77,6 +77,22 @@ jobs:
           with open('worker/wrangler.toml','w',encoding='utf-8') as f: f.write(config)
           print('Existing TERAPHON D1 located. Existing variables preserved.')
           PY
+
+      - name: Extract verified additive migration
+        run: |
+          set -euo pipefail
+          marker='-- BEGIN TERAPHON_WEB_DEVICE_MIGRATION_V1'
+          test "$(grep -Fxc -- "$marker" worker/schema.sql)" = 1
+          sed -n '/^-- BEGIN TERAPHON_WEB_DEVICE_MIGRATION_V1$/,$p' worker/schema.sql > worker/web-device-migration.sql
+          test -s worker/web-device-migration.sql
+
+      - name: Apply additive migration to the existing TERAPHON database
+        uses: cloudflare/wrangler-action@v4
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          workingDirectory: worker
+          command: d1 execute teraphon-licenses --remote --file=web-device-migration.sql
 
       - name: Deploy only teraphon-license Worker
         uses: cloudflare/wrangler-action@v4

@@ -76,7 +76,7 @@ console.log('TERAPHON separated-license worker checks: PASS (trial, persistent w
   const migrationStart = schema.indexOf(migrationMarker);
   assert.ok(migrationStart > 0);
   const migration = schema.slice(migrationStart);
-  const origin = 'https://player.teraphonia.com';
+  const origin = 'https://play.teraphonia.com';
   const token = () => randomBytes(32).toString('hex');
   const hash = value => createHash('sha256').update(value).digest('hex');
 

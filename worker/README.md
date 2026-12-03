@@ -31,7 +31,7 @@ The manual deploy workflow runs the tests, finds the existing D1 database, appli
 
 ## Web device linking API for testing
 
-The following routes are available when `WEB_DEVICE_LINK_ENABLED=true`. Requests use `Authorization: Bearer <64 lowercase hexadecimal characters>`. For browsers, the only allowed Origin is `https://player.teraphonia.com`.
+The following routes are available when `WEB_DEVICE_LINK_ENABLED=true`. Requests use `Authorization: Bearer <64 lowercase hexadecimal characters>`. For browsers, the current player Origin is `https://play.teraphonia.com`.
 
 | Request | Credential | Result |
 | --- | --- | --- |

@@ -273,7 +273,7 @@ function bindingStatements(db,obj,eventType,productPlan) {
     .bind(key,hash)];
 }
 
-const WEB_LINK_ORIGINS = new Set(['https://player.teraphonia.com']);
+const WEB_LINK_ORIGINS = new Set(['https://play.teraphonia.com','https://player.teraphonia.com']);
 const TRIAL_LINK = '@trial';
 const HEX_TOKEN = /^[a-f0-9]{64}$/;
 
@@ -517,7 +517,7 @@ async function checkout(request,env,products,web=false) {
     body:JSON.stringify({
       product_id:products[plan],units:1,
       request_id:crypto.randomUUID(),
-      success_url:web ? 'https://player.teraphonia.com/?purchase=teraphon' : 'https://teraphonia.com/?purchase=teraphon',
+      success_url:web ? 'https://play.teraphonia.com/?purchase=teraphon' : 'https://teraphonia.com/?purchase=teraphon',
       metadata:{tera_device_hash:hash,tera_origin:web?'teraphon_web':'teraphon_android'}
     }),redirect:'manual'
   });

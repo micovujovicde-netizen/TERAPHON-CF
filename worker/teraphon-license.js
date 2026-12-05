@@ -440,6 +440,18 @@ async function nativeWebAccess(request,env,products,path,anchor,now) {
 
 const WEB_LINK_TTL_MS = 5 * 60_000;
 
+async function webEntitlementReply(access, env, now) {
+  const secret = env.WEB_ENTITLEMENT_SIGNING_KEY;
+  if (access.active === true && typeof secret === 'string' && secret.length >= 32 && Number.isFinite(access.validUntil)) {
+    const expires = Math.min(access.validUntil, now + 90_000);
+    const payload = btoa(JSON.stringify({aud:'teraphon-wasm', exp:expires, nonce:crypto.randomUUID()})).replace(/=+$/,'').replace(/\+/g,'-').replace(/\//g,'_');
+    const key = await crypto.subtle.importKey('raw',new TextEncoder().encode(secret),{name:'HMAC',hash:'SHA-256'},false,['sign']);
+    const sig = Array.from(new Uint8Array(await crypto.subtle.sign('HMAC',key,new TextEncoder().encode(payload))), b=>b.toString(16).padStart(2,'0')).join('');
+    return json({...access, webGrant:payload+'.'+sig, webGrantUntil:expires});
+  }
+  return json(access);
+}
+
 async function linkedWebAccess(request,env,products,path) {
   const origin=request.headers.get('Origin');
   if(origin && !WEB_LINK_ORIGINS.has(origin)) return json({error:'Origin forbidden'},403);
@@ -465,7 +477,7 @@ async function linkedWebAccess(request,env,products,path) {
   if(path==='/v2/web/entitlement') {
     const link=await env.DB.prepare('SELECT license_id,anchor_hash FROM teraphon_web_links WHERE browser_hash=?1')
       .bind(hash).first();
-    if(link?.license_id===TRIAL_LINK) return json(await confirmedWebTrial(env.DB,link.anchor_hash,now));
+    if(link?.license_id===TRIAL_LINK) return webEntitlementReply(await confirmedWebTrial(env.DB,link.anchor_hash,now),env,now);
     const license=await env.DB.prepare(`SELECT l.id,l.status,l.product_id,l.expires_at
       FROM teraphon_web_links w JOIN license_devices d
         ON d.license_id=w.license_id AND d.token_hash=w.anchor_hash
@@ -473,11 +485,11 @@ async function linkedWebAccess(request,env,products,path) {
     if(!license) return json({active:false,linked:false});
     const active=licensed(license,products);
     const plan=planMap(products).get(license.product_id)||null;
-    return json({
+    return webEntitlementReply({
       active,linked:true,plan,status:license.status,expiresAt:license.expires_at,
       deviceLimit:3,used:await usedSlots(env.DB,license.id),
       validUntil:active?(license.status==='lifetime'?253402300799000:Date.parse(license.expires_at)):0
-    });
+    },env,now);
   }
   if(path==='/v2/web/link/prepare') {
     const challenge=Array.from(crypto.getRandomValues(new Uint8Array(32)),

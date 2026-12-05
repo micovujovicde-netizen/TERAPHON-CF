@@ -141,4 +141,3 @@ jobs:
           curl -fsS --retry 4 --max-time 15 -H "Origin: $origin" \
             -H "Authorization: Bearer $token" "$url" |
             node -e 'const x=JSON.parse(require("fs").readFileSync(0,"utf8")); if(x.active!==false || x.linked!==false) process.exit(1);'
-| x.linked!==false) process.exit(1);'
